@@ -110,6 +110,9 @@ fn every_app_saves_a_word_under_its_headword() {
     // Nothing to save: numbers, names, fragments.
     assert_eq!(h("fr", "2024"), None);
     assert_eq!(h("fr", "Trump"), None);
+    // A city whose lower case is only a form of another word: the city.
+    assert_eq!(h("fr", "Paris"), None);
+    assert_eq!(h("fr", "paris").as_deref(), Some("pari"));
     assert_eq!(h("fr", "mais0n"), None);
     assert_eq!(h("fr", "fre"), None);
     // German nouns keep their capital, whoever lower-cased them; a verb
@@ -124,6 +127,7 @@ fn every_app_saves_a_word_under_its_headword() {
     // Japanese: the analyser's base form, as the apps pass it.
     assert_eq!(w.headword("ja", "食べた", Some("食べる")).as_deref(), Some("食べる"));
     assert_eq!(h("ja", "猫").as_deref(), Some("猫"));
-    // Chinese words don't change.
+    // Chinese words don't change; traditional characters go to the simplified.
     assert_eq!(h("zh", "喜欢").as_deref(), Some("喜欢"));
+    assert_eq!(h("zh", "喜歡").as_deref(), Some("喜欢"));
 }

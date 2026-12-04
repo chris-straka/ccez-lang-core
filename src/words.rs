@@ -590,7 +590,27 @@ impl Words {
                 return Some(cap);
             }
         }
+        // A name with a capital whose lower case is only a form of another
+        // word ("Paris", the plural of "pari"; "Tours", "Rennes"): the name,
+        // so nothing to save (review, 2026-11-13: a tap on Paris saved
+        // "pari"). A lower case that is a word of its own still wins
+        // ("Maison" at a sentence's start is "maison").
+        if base != "de"
+            && lemma.is_none()
+            && t.chars().next().is_some_and(char::is_uppercase)
+            && self.only_a_name(&base, t)
+            && self.lookup(lang, t, None).is_some_and(|e| e.lemma.is_some())
+        {
+            return None;
+        }
         own(self.lookup(lang, t, lemma)?)
+    }
+
+    /// The dictionary has [word] as written, with only names among its senses.
+    fn only_a_name(&self, base: &str, word: &str) -> bool {
+        let Some(p) = self.pack(base) else { return false };
+        let Some(line) = p.get(word).and_then(|j| serde_json::from_str::<Value>(&j).ok()) else { return false };
+        wiki_entry(word, base, &line, None).is_some_and(|e| !e.senses.is_empty() && e.senses.iter().all(|s| s.pos == "proper noun"))
     }
 
     pub fn lookup(&self, lang: &str, word: &str, lemma: Option<&str>) -> Option<Entry> {
@@ -1076,9 +1096,12 @@ fn cedict_entry(word: &str, found: &[Cedict]) -> Option<Entry> {
     } else {
         word.to_string()
     };
+    // Written in traditional characters: kept under the simplified spelling,
+    // so 說話 and 说话 are one word (review, 2026-11-13).
+    let lemma = (first.trad == word && first.simp != word).then(|| first.simp.clone());
     Some(Entry {
         word: shown,
-        lemma: None,
+        lemma,
         reading: Some(readings.join(", ")),
         ipa: None,
         gender: None,
