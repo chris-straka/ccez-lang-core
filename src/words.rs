@@ -294,6 +294,14 @@ impl Words {
     }
 
     fn lookup_japanese(&self, p: &Pack, word: &str, lemma: Option<&str>) -> Option<Entry> {
+        let (cand, found) = self.ja_found(p, word, lemma)?;
+        ja_entry(&cand, &found)
+    }
+
+    /// A Japanese word's JMdict entries: the spelling the dictionary has
+    /// it under (the dictionary form, the word, its hiragana) and its
+    /// entries, the one meant first.
+    fn ja_found(&self, p: &Pack, word: &str, lemma: Option<&str>) -> Option<(String, Vec<(i64, Value)>)> {
         let mut cands = candidates(word, "ja", lemma);
         let hira = to_hiragana(word);
         if !cands.contains(&hira) {
@@ -316,11 +324,55 @@ impl Words {
             if kana_typed {
                 kana_order(&mut found);
             }
-            if let Some(e) = ja_entry(&cand, &found) {
-                return Some(e);
+            if ja_entry(&cand, &found).is_some() {
+                return Some((cand, found));
             }
         }
         None
+    }
+
+    /// The one spelling a Japanese word is saved under, whatever script
+    /// it came in ([`ja_spelling`]); a conjugated form without its
+    /// `lemma` goes by the analyser's (食べます → 食べる).
+    fn ja_headword(&self, text: &str, lemma: Option<&str>) -> Option<String> {
+        let p = self.pack("ja")?;
+        let (cand, found) = match self.ja_found(&p, text, lemma) {
+            Some(f) => f,
+            None if lemma.is_none() => {
+                let l = self.ja_lemma(text)?;
+                self.ja_found(&p, text, Some(&l))?
+            }
+            None => return None,
+        };
+        ja_spelling(&cand, &found)
+    }
+
+    #[cfg(not(feature = "ja"))]
+    fn ja_lemma(&self, _text: &str) -> Option<String> {
+        None
+    }
+
+    /// One word with only grammar after it (食べ|ます, 行っ|た, 食べ|て|いる):
+    /// that word's dictionary form, as the analyser has it.
+    #[cfg(feature = "ja")]
+    fn ja_lemma(&self, text: &str) -> Option<String> {
+        let seg = self.segmenter()?;
+        let mut morphs = seg.segment(Cow::Borrowed(text)).ok()?;
+        let mut parts = morphs.iter_mut().filter_map(|m| {
+            let surface = text.get(m.byte_start..m.byte_end)?;
+            let d: Vec<String> = m.details().iter().map(|s| s.to_string()).collect();
+            surface.chars().any(char::is_alphanumeric).then_some((surface, d))
+        });
+        let (_, first) = parts.next()?;
+        let grammar = |d: &[String]| {
+            let (pos, sub) = (d.first().map_or("", String::as_str), d.get(1).map_or("", String::as_str));
+            matches!(pos, "助詞" | "助動詞") || (matches!(pos, "動詞" | "形容詞") && matches!(sub, "非自立" | "接尾"))
+        };
+        if grammar(&first) || !parts.all(|(_, d)| grammar(&d)) {
+            return None;
+        }
+        let base = first.get(6).filter(|b| b.as_str() != "*" && !b.is_empty())?;
+        (base != text).then(|| base.clone())
     }
 
     fn lookup_wiki(&self, p: &Pack, base: &str, word: &str, lemma: Option<&str>) -> Option<Entry> {
@@ -543,9 +595,12 @@ impl Words {
     /// 食べる with the analyser's `lemma`). A form that is a word of its own
     /// stays itself ("gare", not "garer"); a phrase keeps the dictionary's
     /// form, or its first word's headword and the rest ("découlent de" →
-    /// "découler de"). None: nothing to save — a number, a name, a fragment
-    /// the dictionary doesn't know. With no dictionary for the language yet,
-    /// the text as it is.
+    /// "découler de"). Japanese has one spelling whatever the script it came
+    /// in (ねこ → 猫, 下さい → ください; kana that could be several words
+    /// stays as met), and with the `ja` feature a conjugated form needs no
+    /// `lemma` (食べます → 食べる). None: nothing to save — a number, a
+    /// name, a fragment the dictionary doesn't know. With no dictionary for
+    /// the language yet, the text as it is.
     pub fn headword(&self, lang: &str, text: &str, lemma: Option<&str>) -> Option<String> {
         let t = text.trim();
         if t.is_empty() || t.chars().any(|c| c.is_numeric()) {
@@ -570,6 +625,10 @@ impl Words {
             let (first, rest) = t.split_once(char::is_whitespace)?;
             let head = self.headword(lang, first, None)?;
             return Some(format!("{head} {}", rest.split_whitespace().collect::<Vec<_>>().join(" ")));
+        }
+        // Japanese: one spelling per word, whatever script it came in.
+        if base == "ja" {
+            return self.ja_headword(t, lemma);
         }
         // A French reflexive verb keeps its "s'" ("s'attarder", not
         // "attarder"; Italian's s' is "si" cut short, and goes).
@@ -936,6 +995,41 @@ fn kana_order(found: &mut [(i64, Value)]) {
     let common = |e: &Value| e.get(2).and_then(Value::as_i64).unwrap_or(0) != 0;
     let senses = |e: &Value| e.get(3).and_then(Value::as_array).map_or(0, Vec::len);
     found.sort_by(|a, b| common(&b.1).cmp(&common(&a.1)).then(senses(&b.1).cmp(&senses(&a.1))));
+}
+
+/// JMdict entries with a kanji spelling that are usually written in
+/// kana ("uk" on the first sense), from `examples/usually_kana.rs`.
+const USUALLY_KANA: &str = include_str!("ja-usually-kana.txt");
+
+fn usually_kana(id: i64) -> bool {
+    static IDS: std::sync::OnceLock<Vec<i64>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| USUALLY_KANA.lines().filter_map(|l| l.trim().parse().ok()).collect()).binary_search(&id).is_ok()
+}
+
+/// The spelling a Japanese word is saved under, the same whichever
+/// script it was met in (review, 2026-11-13: 猫 and ねこ were two words):
+/// its entry's first kanji spelling in use (ねこ, ネコ → 猫; 奇麗 → 綺麗),
+/// or its kana when JMdict says it's usually written in kana (下さい,
+/// ください → ください; 今日は → こんにちは) or has no kanji in use (する,
+/// テレビ; 頑張る, whose kanji are ateji → がんばる). A word met in kana that
+/// could be several everyday words (はし: 箸, 橋, 端; いる: 居る, 入る, 要る)
+/// stays as met: no guess between them.
+fn ja_spelling(cand: &str, found: &[(i64, Value)]) -> Option<String> {
+    let common = |e: &Value| e.get(2).and_then(Value::as_i64).unwrap_or(0) != 0;
+    let kana = |e: &Value| strings(e.get(1)).into_iter().next();
+    let spelling = |id: i64, e: &Value| {
+        let kanji = strings(e.get(0)).into_iter().next().filter(|_| !usually_kana(id));
+        kanji.or_else(|| kana(e))
+    };
+    if is_kana(cand) {
+        let everyday: Vec<&(i64, Value)> = found.iter().filter(|(_, e)| common(e)).collect();
+        let pool: Vec<&(i64, Value)> = if everyday.is_empty() { found.iter().collect() } else { everyday };
+        return Some(match pool.as_slice() {
+            [(id, e)] => spelling(*id, e).unwrap_or_else(|| cand.to_string()),
+            _ => cand.to_string(),
+        });
+    }
+    found.first().and_then(|(id, e)| spelling(*id, e)).or_else(|| Some(cand.to_string()))
 }
 
 fn ja_entry(word: &str, found: &[(i64, Value)]) -> Option<Entry> {

@@ -127,6 +127,21 @@ fn every_app_saves_a_word_under_its_headword() {
     // Japanese: the analyser's base form, as the apps pass it.
     assert_eq!(w.headword("ja", "食べた", Some("食べる")).as_deref(), Some("食べる"));
     assert_eq!(h("ja", "猫").as_deref(), Some("猫"));
+    // One spelling whatever the script (review, 2026-11-13): the kanji,
+    // or the kana for a word usually written in kana.
+    assert_eq!(h("ja", "ねこ").as_deref(), Some("猫"));
+    assert_eq!(h("ja", "ネコ").as_deref(), Some("猫"));
+    assert_eq!(h("ja", "下さい").as_deref(), Some("ください"));
+    assert_eq!(h("ja", "ください").as_deref(), Some("ください"));
+    assert_eq!(h("ja", "解る").as_deref(), Some("わかる"));
+    assert_eq!(h("ja", "頑張る").as_deref(), Some("がんばる"), "no kanji in use (ateji)");
+    // Kana that could be several words stays as met.
+    assert_eq!(h("ja", "はし").as_deref(), Some("はし"));
+    assert_eq!(h("ja", "橋").as_deref(), Some("橋"));
+    assert_eq!(h("ja", "いる").as_deref(), Some("いる"));
+    assert_eq!(h("ja", "はいる").as_deref(), Some("入る"));
+    // A conjugated form needs the analyser (the `ja` feature, tests/japanese.rs).
+    assert_eq!(h("ja", "食べます"), None);
     // Chinese words don't change; traditional characters go to the simplified.
     assert_eq!(h("zh", "喜欢").as_deref(), Some("喜欢"));
     assert_eq!(h("zh", "喜歡").as_deref(), Some("喜欢"));

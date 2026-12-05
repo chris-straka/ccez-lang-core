@@ -10,7 +10,13 @@ use std::process::Command;
 
 use ccez_lang_core::Words;
 
-fn words() -> Option<Words> {
+/// Set up once for every test here (they'd race on the same folder).
+fn words() -> Option<&'static Words> {
+    static WORDS: std::sync::OnceLock<Option<Words>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(set_up).as_ref()
+}
+
+fn set_up() -> Option<Words> {
     let assets = PathBuf::from(std::env::var("CCEZ_LANG_ASSETS").ok()?);
     let root = std::env::temp_dir().join(format!("ccez-lang-ja-{}", std::process::id()));
     if !root.join("ipadic").exists() {
@@ -43,4 +49,19 @@ fn a_sentence_with_furigana_and_dictionary_forms() {
     assert_eq!(neko.accent, Some(1));
     assert_eq!(neko.ruby[0].pitch, [2, 0]);
     assert_eq!(t.iter().map(|t| t.text.as_str()).collect::<String>(), "明日は猫と寿司を食べました。");
+}
+
+#[test]
+fn a_conjugated_form_is_saved_under_its_dictionary_form() {
+    let Some(w) = words() else { return };
+    let h = |t: &str| w.headword("ja", t, None);
+    assert_eq!(h("食べます").as_deref(), Some("食べる"));
+    assert_eq!(h("食べている").as_deref(), Some("食べる"));
+    assert_eq!(h("行った").as_deref(), Some("行く"));
+    assert_eq!(h("高かった").as_deref(), Some("高い"));
+    assert_eq!(h("わかります").as_deref(), Some("わかる"));
+    assert_eq!(h("ねこ").as_deref(), Some("猫"));
+    assert_eq!(h("今日は").as_deref(), Some("こんにちは"));
+    // Two words are a phrase, not a form: nothing to save.
+    assert_eq!(h("情報を得る"), None);
 }
