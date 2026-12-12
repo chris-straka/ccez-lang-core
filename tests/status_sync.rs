@@ -297,3 +297,42 @@ async fn a_failed_language_write_keeps_the_cursor_and_retries_the_download() {
     assert_eq!(Statuses::new(&dir).status("fr", "sel"), Status::Known);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn damaged_or_missing_language_never_uploads_deletions() {
+    use std::future::ready;
+    let s = store("damaged");
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-damaged-{}", std::process::id()));
+    s.set("fr", "pain", Status::Known);
+    s.sync_with("t", |_| ready(Ok(r#"{"seq":0,"words":[]}"#.into())), |_| ready(true)).await.unwrap();
+    let checkpoint = std::fs::read(dir.join("sync.json")).unwrap();
+    let path = dir.join("status-fr.tsv");
+    std::fs::remove_file(&path).unwrap();
+    for damage in [None, Some("incomplete")] {
+        if let Some(data) = damage {
+            std::fs::write(&path, data).unwrap();
+        }
+        let reopened = Statuses::new(&dir);
+        let failed = reopened.sync_with("t", |_| ready(Ok(r#"{"seq":2,"words":[]}"#.into())),
+            |_| -> std::future::Ready<bool> { panic!("unexpected deletion") }).await;
+        assert!(matches!(failed, Err(ccez_lang_core::LangError::Storage { .. })));
+        assert_eq!(std::fs::read(dir.join("sync.json")).unwrap(), checkpoint);
+        if damage.is_some() {
+            assert!(reopened.try_set("fr", "lune", Status::Known).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "incomplete");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_edit_never_enters_the_cache() {
+    let s = store("failed-edit");
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-failed-edit-{}", std::process::id()));
+    s.try_set("fr", "lune", Status::Learning).unwrap();
+    std::fs::create_dir(dir.join("status-fr.part")).unwrap();
+    assert!(s.try_set("fr", "lune", Status::Known).is_err());
+    assert_eq!(s.status("fr", "lune"), Status::Learning);
+    assert_eq!(Statuses::new(&dir).status("fr", "lune"), Status::Learning);
+    std::fs::remove_dir_all(dir).unwrap();
+}

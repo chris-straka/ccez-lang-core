@@ -89,22 +89,36 @@ impl Statuses {
         self.dir.join(format!("status-{lang}.tsv"))
     }
 
-    fn with<T>(&self, lang: &str, f: impl FnOnce(&mut Lang) -> T) -> T {
+    fn load(&self, lang: &str) -> std::io::Result<Lang> {
+        use std::io::{Error, ErrorKind};
+        let text = match std::fs::read_to_string(self.path(lang)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Lang::new()),
+            Err(e) => return Err(e),
+        };
+        let invalid = || Error::new(ErrorKind::InvalidData, "invalid vocabulary row");
+        let mut words = Lang::new();
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            let id = fields.next().filter(|k| !k.is_empty()).ok_or_else(invalid)?;
+            let word = fields.next().filter(|w| !w.is_empty()).ok_or_else(invalid)?;
+            let status = fields.next().and_then(Status::parse).ok_or_else(invalid)?;
+            if fields.next().is_some() || status == Status::New || words.contains_key(id) {
+                return Err(invalid());
+            }
+            words.insert(id.to_string(), (word.to_string(), status));
+        }
+        Ok(words)
+    }
+
+    fn with<T>(&self, lang: &str, f: impl FnOnce(&mut Lang) -> T) -> std::io::Result<T> {
+        use std::collections::hash_map::Entry;
         let mut langs = self.langs.lock().unwrap_or_else(|p| p.into_inner());
-        let words = langs.entry(lang.to_string()).or_insert_with(|| {
-            std::fs::read_to_string(self.path(lang))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    let mut f = l.split('\t');
-                    let k = f.next()?.to_string();
-                    let word = f.next()?.to_string();
-                    let status = Status::parse(f.next()?)?;
-                    (status != Status::New).then_some((k, (word, status)))
-                })
-                .collect()
-        });
-        f(words)
+        let words = match langs.entry(lang.to_string()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(self.load(lang)?),
+        };
+        Ok(f(words))
     }
 
     fn save(&self, lang: &str, words: &Lang) -> std::io::Result<()> {
@@ -113,44 +127,60 @@ impl Statuses {
         write_safely(&self.path(lang), &body)
     }
 
-    fn langs_on_disk(&self) -> Vec<String> {
-        let mut out: HashSet<String> = std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|f| f.file_name().to_string_lossy().strip_prefix("status-").and_then(|n| n.strip_suffix(".tsv")).map(str::to_string))
-            .collect();
+    fn langs_on_disk(&self) -> std::io::Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        std::fs::create_dir_all(&self.dir)?;
+        for file in std::fs::read_dir(&self.dir)? {
+            let name = file?.file_name();
+            if let Some(lang) = name.to_string_lossy().strip_prefix("status-").and_then(|n| n.strip_suffix(".tsv")) {
+                out.insert(lang.to_string());
+            }
+        }
         out.extend(self.langs.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned());
-        out.into_iter().collect()
+        Ok(out)
     }
 
     /// A word's status (New when it was never saved or known).
     pub fn status(&self, lang: &str, word: &str) -> Status {
         let lang = base_lang(lang);
-        self.with(&lang, |w| w.get(&key(word)).map_or(Status::New, |(_, s)| *s))
+        self.with(&lang, |w| w.get(&key(word)).map_or(Status::New, |(_, s)| *s)).unwrap_or(Status::New)
     }
 
     /// Sets a word's status; New forgets it.
     pub fn set(&self, lang: &str, word: &str, status: Status) {
+        // Preserve the original API for callers without error reporting.
+        if self.try_set(lang, word, status).is_err() {
+            eprintln!("Could not save vocabulary change");
+        }
+    }
+
+    pub fn try_set(&self, lang: &str, word: &str, status: Status) -> std::io::Result<()> {
         let lang = base_lang(lang);
+        let word = word.trim();
         let k = key(word);
         if k.is_empty() {
-            return;
+            return Ok(());
         }
-        self.with(&lang, |w| {
+        if word.contains(['\t', '\r', '\n']) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid vocabulary entry"));
+        }
+        self.with(&lang, |words| {
+            let mut next = words.clone();
             if status == Status::New {
-                w.remove(&k);
+                next.remove(&k);
             } else {
-                w.insert(k, (word.trim().to_string(), status));
+                next.insert(k, (word.to_string(), status));
             }
-            let _ = self.save(&lang, w);
-        });
+            self.save(&lang, &next)?;
+            *words = next;
+            Ok(())
+        })?
     }
 
     /// The words with this status, as written.
     pub fn words(&self, lang: &str, status: Status) -> Vec<String> {
         let lang = base_lang(lang);
-        self.with(&lang, |w| w.values().filter(|(_, s)| *s == status).map(|(w, _)| w.clone()).collect())
+        self.with(&lang, |w| w.values().filter(|(_, s)| *s == status).map(|(w, _)| w.clone()).collect()).unwrap_or_default()
     }
 
     /// The share (0-1) of `words`' distinct words that are known, None
@@ -161,21 +191,33 @@ impl Statuses {
         if distinct.is_empty() {
             return None;
         }
-        let known = self.with(&lang, |w| distinct.iter().filter(|k| w.get(*k).is_some_and(|(_, s)| *s == Status::Known)).count());
+        let known = self.with(&lang, |w| distinct.iter().filter(|k| w.get(*k).is_some_and(|(_, s)| *s == Status::Known)).count()).ok()?;
         Some(known as f64 / distinct.len() as f64)
     }
 
     /// Every word saved or known, key "lang:key" → (lang, as written, status).
-    fn snapshot(&self) -> BTreeMap<String, (String, String, Status)> {
+    fn snapshot(&self, state: &SyncState) -> std::io::Result<BTreeMap<String, (String, String, Status)>> {
         let mut now = BTreeMap::new();
-        for lang in self.langs_on_disk() {
+        let langs = self.langs_on_disk()?;
+        // Forgetting the last word writes an empty file. A missing file is not a deletion.
+        let mut checked = HashSet::new();
+        for id in state.sent.keys().chain(state.pending.keys()) {
+            let Some((lang, _)) = id.split_once(':') else { continue };
+            if (state.sent.get(id).is_some_and(|s| *s != Status::New)
+                || state.pending.get(id).is_some_and(|(s, _)| *s != Status::New))
+                && checked.insert(lang) && !self.path(lang).try_exists()?
+            {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing vocabulary file"));
+            }
+        }
+        for lang in langs {
             self.with(&lang, |w| {
                 for (k, (word, s)) in w.iter() {
                     now.insert(format!("{lang}:{k}"), (lang.clone(), word.clone(), *s));
                 }
-            });
+            })?;
         }
-        now
+        Ok(now)
     }
 }
 
@@ -305,7 +347,7 @@ impl Statuses {
         let storage = |e: std::io::Error| LangError::Storage { reason: e.to_string() };
         let mut state = SyncState::read(&state_path).map_err(storage)?;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let now = self.snapshot();
+        let now = self.snapshot(&state).map_err(storage)?;
         // Noted before any network: offline, a change keeps the time it
         // was made. A fresh install's words have no time, so anything
         // another app changed beats them.
@@ -366,7 +408,7 @@ impl Statuses {
                 self.save(&lang, &next).map_err(storage)?;
                 *words = next;
                 Ok::<_, LangError>(())
-            })?;
+            }).map_err(storage)??;
         }
         if seq != state.cursor || !changes.is_empty() {
             state.cursor = seq;
