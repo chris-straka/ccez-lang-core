@@ -232,3 +232,68 @@ async fn a_late_pull_cannot_overwrite_an_edit_or_skip_a_bad_batch() {
         ready(true)
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn undo_after_a_lost_reply_wins_over_the_saved_upload() {
+    use std::future::ready;
+    let s = store("undo");
+    let empty = |_| ready(Ok(r#"{"seq":0,"words":[]}"#.into()));
+    s.sync_with("t", empty, |_| ready(true)).await.unwrap();
+    s.set("fr", "lune", Status::Learning);
+    let received = Mutex::new(String::new());
+    let round = s.sync_with("t", empty, |body| {
+        *received.lock().unwrap() = body;
+        ready(false) // The server committed the upload, then the connection dropped.
+    }).await.unwrap();
+    assert!(round.upload_pending);
+    s.set("fr", "lune", Status::New);
+    let old = received.into_inner().unwrap();
+    let echo = format!(r#"{{"seq":1,"words":{old}}}"#);
+    let correction = Mutex::new(String::new());
+    s.sync_with("t", |_| ready(Ok(echo)), |body| {
+        *correction.lock().unwrap() = body;
+        ready(true)
+    }).await.unwrap();
+    assert_eq!(s.status("fr", "lune"), Status::New);
+    let batch: serde_json::Value = serde_json::from_str(&correction.into_inner().unwrap()).unwrap();
+    let original: serde_json::Value = serde_json::from_str(&old).unwrap();
+    assert_eq!(batch[0]["status"], "new");
+    assert!(batch[0]["at"].as_i64().unwrap() > original[0]["at"].as_i64().unwrap());
+}
+
+#[tokio::test]
+async fn failed_checkpoint_stops_upload_and_a_clean_round_does_not_rewrite_it() {
+    use std::future::ready;
+    let s = store("checkpoint");
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-checkpoint-{}", std::process::id()));
+    let empty = |_| ready(Ok(r#"{"seq":0,"words":[]}"#.into()));
+    s.sync_with("t", empty, |_| ready(true)).await.unwrap();
+    std::fs::create_dir(dir.join("sync.part")).unwrap();
+    s.sync_with("t", empty, |_| ready(true)).await.unwrap();
+    s.set("fr", "pain", Status::Known);
+    let failed = s.sync_with("t", empty, |_| -> std::future::Ready<bool> { panic!("untracked upload") }).await;
+    assert!(matches!(failed, Err(ccez_lang_core::LangError::Storage { .. })));
+    std::fs::remove_dir(dir.join("sync.part")).unwrap();
+    let retry = s.sync_with("t", empty, |_| ready(false)).await.unwrap();
+    assert!(retry.upload_pending);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_language_write_keeps_the_cursor_and_retries_the_download() {
+    use std::future::ready;
+    let s = store("disk");
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-disk-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("status-fr.part")).unwrap();
+    let pull = |since| {
+        assert_eq!(since, 0);
+        ready(Ok(r#"{"seq":1,"words":[{"lang":"fr","word":"sel","status":"known","at":1}]}"#.into()))
+    };
+    assert!(s.sync_with("t", pull, |_| ready(true)).await.is_err());
+    assert_eq!(s.status("fr", "sel"), Status::New);
+    std::fs::remove_dir(dir.join("status-fr.part")).unwrap();
+    let retry = s.sync_with("t", pull, |_| ready(true)).await.unwrap();
+    assert_eq!(retry.changes.len(), 1);
+    assert_eq!(Statuses::new(&dir).status("fr", "sel"), Status::Known);
+    std::fs::remove_dir_all(dir).unwrap();
+}

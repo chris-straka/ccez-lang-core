@@ -67,4 +67,6 @@ MIT (LICENSE). Data credits: CREDITS.md.
 `Statuses::sync_with` accepts an app-provided pull and push for the same
 word protocol. It uses the existing cursor and pending changes. Return true
 from push only after the server accepts the batch. Check `upload_pending`
-to retry after an interrupted upload.
+to retry after an interrupted upload. An undo while a reply is missing
+stays pending, even if it restores the last confirmed status. The cursor
+advances only after incoming changes are saved.

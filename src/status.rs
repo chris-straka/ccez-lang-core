@@ -107,14 +107,10 @@ impl Statuses {
         f(words)
     }
 
-    fn save(&self, lang: &str) {
-        let path = self.path(lang);
-        let dir = self.dir.clone();
-        self.with(lang, |words| {
-            let body: String = words.iter().map(|(k, (w, s))| format!("{k}\t{w}\t{}\n", s.as_str())).collect();
-            let _ = std::fs::create_dir_all(&dir);
-            write_safely(&path, &body);
-        });
+    fn save(&self, lang: &str, words: &Lang) -> std::io::Result<()> {
+        let body: String = words.iter().map(|(k, (w, s))| format!("{k}\t{w}\t{}\n", s.as_str())).collect();
+        std::fs::create_dir_all(&self.dir)?;
+        write_safely(&self.path(lang), &body)
     }
 
     fn langs_on_disk(&self) -> Vec<String> {
@@ -141,15 +137,14 @@ impl Statuses {
         if k.is_empty() {
             return;
         }
-        self.with(&lang, |w| match status {
-            Status::New => {
+        self.with(&lang, |w| {
+            if status == Status::New {
                 w.remove(&k);
+            } else {
+                w.insert(k, (word.trim().to_string(), status));
             }
-            s => {
-                w.insert(k, (word.trim().to_string(), s));
-            }
+            let _ = self.save(&lang, w);
         });
-        self.save(&lang);
     }
 
     /// The words with this status, as written.
@@ -198,10 +193,13 @@ struct SyncState {
 }
 
 impl SyncState {
-    fn read(path: &Path) -> Self {
-        let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-            return Self { fresh: true, ..Self::default() };
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self { fresh: true, ..Self::default() }),
+            Err(e) => return Err(e),
         };
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
         let sent = v["sent"].as_object().into_iter().flatten().filter_map(|(k, s)| Some((k.clone(), Status::parse(s.as_str()?)?))).collect();
         let pending = v["pending"]
             .as_object()
@@ -209,7 +207,7 @@ impl SyncState {
             .flatten()
             .filter_map(|(k, p)| Some((k.clone(), (Status::parse(p["status"].as_str()?)?, p["at"].as_i64()?))))
             .collect();
-        Self { cursor: v["cursor"].as_i64().unwrap_or(0), sent, pending, fresh: false }
+        Ok(Self { cursor: v["cursor"].as_i64().unwrap_or(0), sent, pending, fresh: false })
     }
 
     fn json(&self) -> String {
@@ -219,19 +217,25 @@ impl SyncState {
         serde_json::json!({ "cursor": self.cursor, "sent": sent, "pending": pending }).to_string()
     }
 
-    /// Notes what differs from what was last sent, stamped `at` the first
-    /// time it's seen; what went back to its sent status is dropped.
+    /// A pending upload might have been accepted before the reply was lost.
+    /// Undoing it is another edit, even when back at the last confirmed state.
     fn note(&mut self, now: &BTreeMap<String, (String, String, Status)>, at: i64) {
-        let mut want: BTreeMap<String, Status> =
-            now.iter().filter(|(k, (_, _, st))| self.sent.get(*k) != Some(st)).map(|(k, (_, _, st))| (k.clone(), *st)).collect();
-        for (k, s) in &self.sent {
-            if !now.contains_key(k) && *s != Status::New {
-                want.insert(k.clone(), Status::New);
+        for (k, (status, when)) in &mut self.pending {
+            let local = now.get(k).map_or(Status::New, |(_, _, s)| *s);
+            if *status != local {
+                *status = local;
+                *when = at.max(when.saturating_add(1));
             }
         }
-        self.pending.retain(|k, (st, _)| want.get(k) == Some(st));
-        for (k, st) in want {
-            self.pending.entry(k).or_insert((st, at));
+        for (k, (_, _, st)) in now {
+            if self.sent.get(k) != Some(st) {
+                self.pending.entry(k.clone()).or_insert((*st, at));
+            }
+        }
+        for (k, s) in &self.sent {
+            if *s != Status::New && !now.contains_key(k) {
+                self.pending.entry(k.clone()).or_insert((Status::New, at));
+            }
         }
     }
 }
@@ -298,16 +302,22 @@ impl Statuses {
         let _done = Done(&self.syncing);
 
         let state_path = self.dir.join("sync.json");
-        let mut state = SyncState::read(&state_path);
+        let storage = |e: std::io::Error| LangError::Storage { reason: e.to_string() };
+        let mut state = SyncState::read(&state_path).map_err(storage)?;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let now = self.snapshot();
         // Noted before any network: offline, a change keeps the time it
         // was made. A fresh install's words have no time, so anything
         // another app changed beats them.
         state.note(&now, if state.fresh { 1 } else { clock });
-        let _ = std::fs::create_dir_all(&self.dir);
-        write_safely(&state_path, &state.json());
-        state.fresh = false;
+        let checkpoint = |state: &SyncState| {
+            std::fs::create_dir_all(&self.dir)
+                .and_then(|_| write_safely(&state_path, &state.json()))
+                .map_err(storage)
+        };
+        if state.fresh || !state.pending.is_empty() {
+            checkpoint(&state)?;
+        }
 
         let down: serde_json::Value = serde_json::from_str(&pull(state.cursor).await?).map_err(|_| LangError::BadResponse)?;
         let seq = down["seq"].as_i64().filter(|n| *n >= 0).ok_or(LangError::BadResponse)?;
@@ -319,7 +329,7 @@ impl Statuses {
             Some((lang, word, Status::parse(w["status"].as_str()?)?, w["at"].as_i64()?))
         }).collect::<Option<Vec<_>>>().ok_or(LangError::BadResponse)?;
         let mut came = Vec::new();
-        let mut changed_langs = HashSet::new();
+        let mut updates = BTreeMap::new();
         for (lang, word, status, at) in parsed {
             let lang = base_lang(lang);
             let k = format!("{lang}:{}", key(word));
@@ -333,30 +343,35 @@ impl Statuses {
             if here == Some(status) || (status == Status::New && here.is_none()) {
                 continue;
             }
-            let changed = self.with(&lang, |words| {
-                let id = key(word);
-                // Preserve an edit made while the pull was in flight. The next
-                // round observes it against the server state recorded above.
-                if words.get(&id).map(|(_, s)| *s) != here {
-                    return false;
-                }
-                if status == Status::New {
-                    words.remove(&id);
-                } else {
-                    words.insert(id, (word.to_string(), status));
-                }
-                true
-            });
-            if changed {
-                changed_langs.insert(lang.clone());
-                came.push(WordState { lang, word: word.to_string(), status });
-            }
+            updates.entry(lang).or_insert_with(Vec::new).push((word, status, here));
         }
-        for lang in changed_langs {
-            self.save(&lang);
+        // Publish each language to memory only after its file is replaced.
+        // A failed write leaves the cursor in place for the next pull.
+        for (lang, edits) in updates {
+            self.with(&lang, |words| {
+                let mut next = words.clone();
+                for (word, status, here) in edits {
+                    let id = key(word);
+                    // Preserve edits made while the pull was in flight.
+                    if words.get(&id).map(|(_, s)| *s) != here {
+                        continue;
+                    }
+                    if status == Status::New {
+                        next.remove(&id);
+                    } else {
+                        next.insert(id, (word.to_string(), status));
+                    }
+                    came.push(WordState { lang: lang.clone(), word: word.to_string(), status });
+                }
+                self.save(&lang, &next).map_err(storage)?;
+                *words = next;
+                Ok::<_, LangError>(())
+            })?;
         }
-        state.cursor = seq;
-        write_safely(&state_path, &state.json());
+        if seq != state.cursor || !changes.is_empty() {
+            state.cursor = seq;
+            checkpoint(&state)?;
+        }
 
         if !state.pending.is_empty() {
             let up: Vec<serde_json::Value> = state
@@ -376,18 +391,17 @@ impl Statuses {
             for (k, (st, _)) in std::mem::take(&mut state.pending) {
                 state.sent.insert(k, st);
             }
-            write_safely(&state_path, &state.json());
+            checkpoint(&state)?;
         }
         Ok(SyncRound { changes: came, upload_pending: false })
     }
 }
 
 /// Writes `body` to `path` whole or not at all.
-fn write_safely(path: &Path, body: &str) {
+fn write_safely(path: &Path, body: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("part");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
