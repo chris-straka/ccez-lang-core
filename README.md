@@ -63,3 +63,8 @@ JMdict; both download into `~/.cache/ccez-dict`). A candidate to merge
 into one pipeline and one pack format.
 
 MIT (LICENSE). Data credits: CREDITS.md.
+
+`Statuses::sync_with` accepts an app-provided pull and push for the same
+word protocol. It uses the existing cursor and pending changes. Return true
+from push only after the server accepts the batch. Check `upload_pending`
+to retry after an interrupted upload.

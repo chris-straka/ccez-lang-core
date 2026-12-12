@@ -236,6 +236,13 @@ impl SyncState {
     }
 }
 
+/// A pull remains useful even if the upload must be retried.
+#[cfg(feature = "net")]
+pub struct SyncRound {
+    pub changes: Vec<WordState>,
+    pub upload_pending: bool,
+}
+
 #[cfg(feature = "net")]
 impl Statuses {
     /// One round with ccez-words at `server`: what changed elsewhere
@@ -245,8 +252,42 @@ impl Statuses {
     /// ("ccez-keys:phone"). A round already running makes this a no-op.
     pub async fn sync(&self, server: &str, from: &str) -> crate::Result<Vec<WordState>> {
         use crate::LangError;
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap_or_default();
+        let base = server.trim_end_matches('/');
+        let net = |e: reqwest::Error| if e.is_timeout() { LangError::Timeout } else { LangError::Network };
+        let http = &http;
+        let round = self.sync_with(
+            from,
+            |since| async move {
+                let res = http.get(format!("{base}/words?since={since}")).send().await.map_err(net)?;
+                res.error_for_status().map_err(net)?.text().await.map_err(net)
+            },
+            |body| {
+                let req = http.post(format!("{base}/words"))
+                    .header("content-type", "application/json").body(body);
+                async move { req.send().await.is_ok_and(|res| res.status().is_success()) }
+            },
+        ).await?;
+        Ok(round.changes)
+    }
+
+    /// Use the same on-disk cursor, conflict resolution and offline timestamps
+    /// with a transport supplied by the app. Pull returns the /words JSON.
+    /// Push accepts a JSON array and returns true only after acknowledgement.
+    /// Retries reuse the original timestamps, including after a partial upload.
+    pub async fn sync_with<Read, Write>(
+        &self,
+        from: &str,
+        pull: impl FnOnce(i64) -> Read,
+        push: impl Fn(String) -> Write,
+    ) -> crate::Result<SyncRound>
+    where
+        Read: std::future::Future<Output = crate::Result<String>>,
+        Write: std::future::Future<Output = bool>,
+    {
+        use crate::LangError;
         if self.syncing.swap(true, Ordering::SeqCst) {
-            return Ok(Vec::new());
+            return Ok(SyncRound { changes: Vec::new(), upload_pending: false });
         }
         struct Done<'a>(&'a AtomicBool);
         impl Drop for Done<'_> {
@@ -268,17 +309,18 @@ impl Statuses {
         write_safely(&state_path, &state.json());
         state.fresh = false;
 
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap_or_default();
-        let base = server.trim_end_matches('/');
-        let net = |e: reqwest::Error| if e.is_timeout() { LangError::Timeout } else { LangError::Network };
-        let res = http.get(format!("{base}/words?since={}", state.cursor)).send().await.map_err(net)?;
-        let down: serde_json::Value = serde_json::from_str(&res.text().await.map_err(net)?).map_err(|_| LangError::BadResponse)?;
+        let down: serde_json::Value = serde_json::from_str(&pull(state.cursor).await?).map_err(|_| LangError::BadResponse)?;
+        let seq = down["seq"].as_i64().filter(|n| *n >= 0).ok_or(LangError::BadResponse)?;
+        // Validate the whole batch before changing a word or advancing the cursor.
+        let changes = down["words"].as_array().ok_or(LangError::BadResponse)?;
+        let parsed = changes.iter().map(|w| {
+            let lang = w["lang"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))?;
+            let word = w["word"].as_str().filter(|s| !s.is_empty() && !s.contains(['\t', '\r', '\n']))?;
+            Some((lang, word, Status::parse(w["status"].as_str()?)?, w["at"].as_i64()?))
+        }).collect::<Option<Vec<_>>>().ok_or(LangError::BadResponse)?;
         let mut came = Vec::new();
-        for w in down["words"].as_array().into_iter().flatten() {
-            let (Some(lang), Some(word), Some(status)) = (w["lang"].as_str(), w["word"].as_str(), w["status"].as_str().and_then(Status::parse)) else {
-                continue;
-            };
-            let at = w["at"].as_i64().unwrap_or(0);
+        let mut changed_langs = HashSet::new();
+        for (lang, word, status, at) in parsed {
             let lang = base_lang(lang);
             let k = format!("{lang}:{}", key(word));
             // Changed here later than there: ours goes up instead.
@@ -291,18 +333,29 @@ impl Statuses {
             if here == Some(status) || (status == Status::New && here.is_none()) {
                 continue;
             }
-            self.with(&lang, |words| match status {
-                Status::New => {
-                    words.remove(&key(word));
+            let changed = self.with(&lang, |words| {
+                let id = key(word);
+                // Preserve an edit made while the pull was in flight. The next
+                // round observes it against the server state recorded above.
+                if words.get(&id).map(|(_, s)| *s) != here {
+                    return false;
                 }
-                s => {
-                    words.insert(key(word), (word.to_string(), s));
+                if status == Status::New {
+                    words.remove(&id);
+                } else {
+                    words.insert(id, (word.to_string(), status));
                 }
+                true
             });
-            self.save(&lang);
-            came.push(WordState { lang, word: word.to_string(), status });
+            if changed {
+                changed_langs.insert(lang.clone());
+                came.push(WordState { lang, word: word.to_string(), status });
+            }
         }
-        state.cursor = down["seq"].as_i64().unwrap_or(state.cursor);
+        for lang in changed_langs {
+            self.save(&lang);
+        }
+        state.cursor = seq;
         write_safely(&state_path, &state.json());
 
         if !state.pending.is_empty() {
@@ -315,21 +368,17 @@ impl Statuses {
                     Some(serde_json::json!({ "lang": lang, "word": word, "status": st.as_str(), "at": at, "from": from }))
                 })
                 .collect();
-            let posted = http
-                .post(format!("{base}/words"))
-                .header("content-type", "application/json")
-                .body(serde_json::Value::Array(up).to_string())
-                .send()
-                .await;
-            // Not taken: it stays pending and goes up next round.
-            if posted.is_ok_and(|res| res.status().is_success()) {
-                for (k, (st, _)) in std::mem::take(&mut state.pending) {
-                    state.sent.insert(k, st);
+            for batch in up.chunks(256) {
+                if !push(serde_json::to_string(batch).map_err(|_| LangError::BadResponse)?).await {
+                    return Ok(SyncRound { changes: came, upload_pending: true });
                 }
-                write_safely(&state_path, &state.json());
             }
+            for (k, (st, _)) in std::mem::take(&mut state.pending) {
+                state.sent.insert(k, st);
+            }
+            write_safely(&state_path, &state.json());
         }
-        Ok(came)
+        Ok(SyncRound { changes: came, upload_pending: false })
     }
 }
 

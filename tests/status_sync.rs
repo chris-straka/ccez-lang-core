@@ -182,3 +182,53 @@ async fn what_came_down_is_kept_when_the_upload_fails() {
     assert_eq!(server.lock().unwrap().status("fr:soleil").as_deref(), Some("learning"));
     assert_eq!(server.lock().unwrap().status("fr:étoile").as_deref(), Some("learning"));
 }
+
+#[tokio::test]
+async fn alternate_transport_retries_only_unconfirmed_changes_after_restart() {
+    use std::future::ready;
+    let s = store("transport");
+    let pull = |since| ready(Ok(serde_json::json!({"seq":since, "words":[]}).to_string()));
+    s.sync_with("test", pull, |_| ready(true)).await.unwrap();
+    for n in 0..257 {
+        s.set("fr", &format!("mot{n}"), Status::Learning);
+    }
+    let uploads = Mutex::new(Vec::new());
+    let push = |body: String| {
+        let batch: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(batch.len() <= 256);
+        let mut sent = uploads.lock().unwrap();
+        sent.push(batch);
+        ready(sent.len() != 2)
+    };
+    let partial = s.sync_with("test", pull, push).await.unwrap();
+    assert!(partial.upload_pending);
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-transport-{}", std::process::id()));
+    let again = Statuses::new(&dir);
+    let reply = serde_json::json!({"seq":256, "words":uploads.lock().unwrap()[0]});
+    let done = again.sync_with("test", |_| ready(Ok(reply.to_string())), push).await.unwrap();
+    assert!(!done.upload_pending);
+    let sent = uploads.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1], sent[2]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_late_pull_cannot_overwrite_an_edit_or_skip_a_bad_batch() {
+    use std::future::ready;
+    let s = store("inflight");
+    let down = r#"{"seq":1,"words":[{"lang":"fr","word":"soleil","at":10,"status":"known"}]}"#;
+    s.sync_with("t", |_| {
+        s.set("fr", "soleil", Status::Learning);
+        ready(Ok(down.into()))
+    }, |_| ready(true)).await.unwrap();
+    assert_eq!(s.status("fr", "soleil"), Status::Learning);
+    assert!(s.sync_with("t", |_| ready(Ok(r#"{"seq":2,"words":[{}]}"#.into())), |_| ready(true)).await.is_err());
+    s.sync_with("t", |since| {
+        assert_eq!(since, 1);
+        ready(Ok(r#"{"seq":1,"words":[]}"#.into()))
+    }, |body| {
+        assert!(body.contains("learning"));
+        ready(true)
+    }).await.unwrap();
+}
