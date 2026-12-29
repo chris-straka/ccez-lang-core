@@ -155,6 +155,31 @@ impl Statuses {
     }
 
     pub fn try_set(&self, lang: &str, word: &str, status: Status) -> std::io::Result<()> {
+        self.set_with_usage(lang, word, status, None)
+    }
+
+    /// Queue only the selected form and its displayed sentence until the learning upload.
+    /// The headword remains the identity, even for an inflected selection.
+    pub fn learn_in(&self, lang: &str, word: &str, term: &str, sentence: &str) -> std::io::Result<()> {
+        let term = term.trim();
+        let sentence = sentence.trim();
+        let usage = (!term.is_empty() && term.chars().count() <= 100 && sentence.chars().count() <= 360
+            && sentence.contains(term) && sentence != term)
+            .then(|| serde_json::json!({"term":term,"sentence":sentence}));
+        self.set_with_usage(lang, word, Status::Learning, usage)
+    }
+
+    // Guarded by langs, like status files. Never append a sentence to a TSV or a sync receipt.
+    fn usages(&self) -> BTreeMap<String, serde_json::Value> {
+        std::fs::read(self.dir.join("pending-usage.json")).ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+    }
+
+    fn save_usages(&self, usages: &BTreeMap<String, serde_json::Value>) -> std::io::Result<()> {
+        write_safely(&self.dir.join("pending-usage.json"), &serde_json::to_string(usages)?)
+    }
+
+    fn set_with_usage(&self, lang: &str, word: &str, status: Status, usage: Option<serde_json::Value>) -> std::io::Result<()> {
         let lang = base_lang(lang);
         let word = word.trim();
         let k = key(word);
@@ -166,6 +191,7 @@ impl Statuses {
         }
         self.with(&lang, |words| {
             let mut next = words.clone();
+            let id = format!("{lang}:{k}");
             if status == Status::New {
                 next.remove(&k);
             } else {
@@ -173,7 +199,13 @@ impl Statuses {
             }
             self.save(&lang, &next)?;
             *words = next;
-            Ok(())
+            let mut usages = self.usages();
+            if let Some(usage) = usage {
+                usages.insert(id, usage);
+            } else if usages.remove(&id).is_none() {
+                return Ok(());
+            }
+            self.save_usages(&usages)
         })?
     }
 
@@ -348,6 +380,7 @@ impl Statuses {
         let mut state = SyncState::read(&state_path).map_err(storage)?;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let now = self.snapshot(&state).map_err(storage)?;
+        let usages = self.usages();
         // Noted before any network: offline, a change keeps the time it
         // was made. A fresh install's words have no time, so anything
         // another app changed beats them.
@@ -422,7 +455,11 @@ impl Statuses {
                 .filter_map(|(k, (st, at))| {
                     let (lang, w) = k.split_once(':')?;
                     let word = now.get(k).map_or(w, |(_, written, _)| written.as_str());
-                    Some(serde_json::json!({ "lang": lang, "word": word, "status": st.as_str(), "at": at, "from": from }))
+                    let mut row = serde_json::json!({ "lang": lang, "word": word, "status": st.as_str(), "at": at, "from": from });
+                    if *st == Status::Learning && let Some(usage) = usages.get(k) {
+                        row["context"] = usage.clone();
+                    }
+                    Some(row)
                 })
                 .collect();
             for batch in up.chunks(256) {
@@ -434,6 +471,13 @@ impl Statuses {
                 state.sent.insert(k, st);
             }
             checkpoint(&state)?;
+        }
+        if !usages.is_empty() {
+            let _guard = self.langs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut remaining = self.usages();
+            // Do not consume a selection made during this round.
+            remaining.retain(|k, v| !now.contains_key(k) || usages.get(k) != Some(v));
+            self.save_usages(&remaining).map_err(storage)?;
         }
         Ok(SyncRound { changes: came, upload_pending: false })
     }

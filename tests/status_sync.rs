@@ -336,3 +336,27 @@ fn failed_edit_never_enters_the_cache() {
     assert_eq!(Statuses::new(&dir).status("fr", "lune"), Status::Learning);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn the_selected_usage_survives_offline_and_leaves_after_ack() {
+    use std::future::ready;
+    let s = store("usage");
+    let dir = std::env::temp_dir().join(format!("ccez-lang-sync-usage-{}", std::process::id()));
+    let pull = |_| ready(Ok(r#"{"seq":0,"words":[]}"#.into()));
+    let sentence = "Ils freinent devant la gare.";
+    s.learn_in("fr", "freiner", "freinent", sentence).unwrap();
+    let check = |body: String| {
+        let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows[0]["word"], "freiner");
+        assert_eq!(rows[0]["context"]["term"], "freinent");
+        assert_eq!(rows[0]["context"]["sentence"], sentence);
+    };
+    s.sync_with("t", pull, |body| { check(body); ready(false) }).await.unwrap();
+    let reopened = Statuses::new(&dir);
+    reopened.sync_with("t", pull, |body| { check(body); ready(true) }).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("pending-usage.json")).unwrap(), "{}");
+    reopened.learn_in("fr", "gare", "gare", sentence).unwrap();
+    reopened.set("fr","gare",Status::Known);
+    reopened.sync_with("t", pull, |body| { assert!(!body.contains("context")); ready(true) }).await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
