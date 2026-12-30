@@ -503,12 +503,26 @@ impl Words {
         }
     }
 
+    /// Use the offline dictionary owned by another app without a copy.
+    /// A failed replacement leaves the last good pack available.
+    pub fn attach_pack(&self, lang: &str, file: std::fs::File) -> std::io::Result<()> {
+        let pack = Pack::from_file(file)?;
+        self.packs.lock().unwrap_or_else(|p| p.into_inner()).insert(base_lang(lang), Arc::new(pack));
+        Ok(())
+    }
+
+    /// Drop the shared handle and its cached blocks. A local pack, if
+    /// installed, can be opened again on the next lookup.
+    pub fn detach_pack(&self, lang: &str) {
+        self.packs.lock().unwrap_or_else(|p| p.into_inner()).remove(&base_lang(lang));
+    }
+
     /// Whether the language's dictionary is installed (for Japanese with
     /// the `ja` feature, with its analyser's files in `root/ipadic` and
     /// the pitch accents).
     pub fn ready(&self, lang: &str) -> bool {
         let base = base_lang(lang);
-        self.pack_path(&base).exists()
+        (self.packs.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&base) || self.pack_path(&base).exists())
             && (base != "ja" || !cfg!(feature = "ja") || (self.ipadic().join("metadata.json").exists() && self.pitch_path().exists()))
     }
 

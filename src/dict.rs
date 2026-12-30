@@ -149,7 +149,12 @@ fn bad(what: &str) -> io::Error {
 
 impl Pack {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Read a pack sent by an app that owns its storage. All reads use
+    /// explicit positions so the sender and receiver can share a descriptor.
+    pub fn from_file(file: File) -> io::Result<Self> {
         let size = file.metadata()?.len();
         let mut magic = [0u8; 8];
         file.read_exact_at(&mut magic, 0)?;
@@ -159,13 +164,16 @@ impl Pack {
         let mut tail = [0u8; 8];
         file.read_exact_at(&mut tail, size - 8)?;
         let index_at = u64::from_le_bytes(tail);
-        if index_at >= size - 8 {
+        if index_at < 8 || index_at >= size - 8 || size - 8 - index_at > 16 * 1024 * 1024 {
             return Err(bad("index out of range"));
         }
         let mut raw = vec![0u8; (size - 8 - index_at) as usize];
         file.read_exact_at(&mut raw, index_at)?;
         let mut r = &raw[..];
         let count = take_u32(&mut r)? as usize;
+        if count > r.len() / 14 {
+            return Err(bad("index cut short"));
+        }
         let mut index = Vec::with_capacity(count);
         for _ in 0..count {
             let len = take::<2>(&mut r).map(u16::from_le_bytes)? as usize;
@@ -176,6 +184,9 @@ impl Pack {
             r = &r[len..];
             let off = take::<8>(&mut r).map(u64::from_le_bytes)?;
             let blen = take_u32(&mut r)?;
+            if off < 8 || off > index_at || u64::from(blen) > index_at - off {
+                return Err(bad("block out of range"));
+            }
             index.push((key, off, blen));
         }
         Ok(Self {

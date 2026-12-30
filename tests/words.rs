@@ -24,6 +24,26 @@ fn words() -> Words {
 }
 
 #[test]
+fn shared_pack_supplies_both_lookups_and_headwords_without_copying() {
+    let root = std::env::temp_dir().join(format!("words-shared-pack-{}", std::process::id()));
+    let sender = Words::new(root.join("source"));
+    sender.install("fr", &fixture("fr.tsv")).unwrap();
+    let reader = Words::new(root.join("reader"));
+    let file = std::fs::File::open(root.join("source/fr.pack")).unwrap();
+    reader.attach_pack("fr-CA", file.try_clone().unwrap()).unwrap();
+    drop(file);
+    assert!(reader.ready("fr"));
+    assert!(reader.attach_pack("fr", std::fs::File::open(fixture("fr.tsv")).unwrap()).is_err());
+    assert_eq!(reader.lookup("fr", "maison", None).unwrap().senses[0].meanings, ["house"]);
+    assert_eq!(reader.headword("fr", "freinent", None).as_deref(), Some("freiner"));
+    assert!(!root.join("reader").exists());
+    reader.detach_pack("fr");
+    assert!(!reader.ready("fr-CA"));
+    assert!(reader.lookup("fr", "maison", None).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn french_entries_bring_gender_article_and_lemma() {
     let w = words();
     assert!(w.ready("fr-CA"));
