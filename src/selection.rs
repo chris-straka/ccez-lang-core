@@ -32,14 +32,29 @@ fn cue(before: &str, term: &str, after: &str) -> Option<Value> {
     }
     let left = before.rsplit(boundary).next().unwrap_or("");
     let right = after.split_inclusive(boundary).next().unwrap_or("");
-    let sentence = compact(&format!("{left}{term}{right}"));
-    if sentence.chars().count() > MAX_SENTENCE
-        || sentence.chars().any(char::is_control)
-        || key(&sentence) == key(&term)
-    {
+    // Keep the actual tap while normalizing spaces. Re-finding the spelling
+    // afterwards is ambiguous when a sentence contains the same word twice.
+    let mut prefix = compact(left);
+    if !prefix.is_empty() && left.ends_with(char::is_whitespace) {
+        prefix.push(' ');
+    }
+    let mut suffix = compact(right);
+    if !suffix.is_empty() && right.starts_with(char::is_whitespace) {
+        suffix.insert(0, ' ');
+    }
+    // A long sentence still has useful context. Share the available space
+    // between both sides and give unused space to the longer one.
+    let room = MAX_SENTENCE - term.chars().count();
+    let keep_left = (room / 2).max(room.saturating_sub(suffix.chars().count()));
+    let skip = prefix.chars().count().saturating_sub(keep_left);
+    let left: String = prefix.chars().skip(skip).collect();
+    let left = left.trim_start();
+    let right: String = suffix.chars().take(room - left.chars().count()).collect();
+    let sentence = format!("{left}{term}{}", right.trim_end());
+    if sentence.chars().any(char::is_control) || key(&sentence) == key(&term) {
         return None;
     }
-    Some(json!({"term":term, "sentence":sentence}))
+    Some(json!({"term":term, "sentence":sentence,"start":left.encode_utf16().count()}))
 }
 
 /// Extract one sentence when the app only knows the surface form.
@@ -79,7 +94,8 @@ pub fn usage(term: &str, text: &str) -> Option<Value> {
     None
 }
 
-/// Resolve a half-open selection. Invalid offsets, including split surrogate
+/// Resolve a half-open selection. The cue's start is relative to its compact
+/// sentence in UTF-16 units. Invalid offsets, including split surrogate
 /// pairs, must never silently learn a different occurrence.
 pub fn selected(text: &str, start: usize, end: usize) -> Option<(String, Option<Value>)> {
     if start >= end {
@@ -130,6 +146,29 @@ mod tests {
         assert!(selected(line, 0, 1).is_none());
         assert!(selected(line, 2, 900).is_none());
         assert!(selected("a. b", 0, 4).is_none());
+    }
+    #[test]
+    fn a_long_sentence_keeps_the_exact_tap_and_its_neighbours() {
+        let text = format!(
+            "Avant. {}Le sens du mot 🎬 je   me sens bien {}. Après.",
+            "à ".repeat(240),
+            "ici ".repeat(120)
+        );
+        for at in [text.find("sens").unwrap(), text.rfind("sens").unwrap()] {
+            let start = text[..at].encode_utf16().count();
+            let (_, cue) = selected(&text, start, start + 4).unwrap();
+            let cue = cue.unwrap();
+            let sentence = cue["sentence"].as_str().unwrap();
+            assert!(sentence.chars().count() <= MAX_SENTENCE);
+            assert!(sentence.contains("Le sens du mot 🎬 je me sens bien"));
+            let tapped = if at == text.find("sens").unwrap() {
+                sentence.find("sens")
+            } else {
+                sentence.rfind("sens")
+            }
+            .unwrap();
+            assert_eq!(cue["start"], sentence[..tapped].encode_utf16().count());
+        }
     }
     #[test]
     fn phrases_and_unspaced_scripts() {

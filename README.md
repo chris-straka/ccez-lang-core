@@ -26,7 +26,9 @@ of ccez-tube's core; nothing in it touches YouTube.
 
 Use `selection::selected(text, start, end)` for an exact word or phrase.
 Offsets are UTF-16 with an exclusive end. The result contains the selected
-term and an optional cue of at most 360 characters. Use `selection::usage`
+term and an optional cue of at most 360 characters. The cue's `start` is
+the UTF-16 offset in its own sentence after normalizing spaces. Long
+sentences keep the text around the tap. Use `selection::usage`
 for a known surface form in a caption. `Statuses::learn_in` retains this
 cue for offline saves and drops it after acknowledgement. Keep the full
 passage local unless the learner explicitly saves a snippet.
@@ -34,7 +36,7 @@ passage local unless the learner explicitly saves a snippet.
 ## Use
 
     [dependencies]
-    ccez-lang-core = { git = "https://github.com/chris-straka/ccez-lang-core", tag = "v0.2.7" }
+    ccez-lang-core = { git = "https://github.com/chris-straka/ccez-lang-core", tag = "v0.2.8" }
 
 Features: `net` (default: sync and the AI client, over rustls),
 `ja` (Japanese words and furigana with lindera; IPAdic's files are read
