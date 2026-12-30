@@ -27,6 +27,7 @@ pub mod selection;
 pub mod sense;
 pub mod status;
 pub mod words;
+pub mod words_client;
 
 pub use error::{LangError, Result};
 pub use lexicon;

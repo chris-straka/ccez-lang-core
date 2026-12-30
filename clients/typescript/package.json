@@ -1,0 +1,22 @@
+{
+  "name": "@ccez/words-client",
+  "version": "0.3.0",
+  "description": "Resolve and save a selected occurrence with Words",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src/index.ts"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

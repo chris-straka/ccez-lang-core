@@ -24,6 +24,8 @@ of ccez-tube's core; nothing in it touches YouTube.
 
 ## Selections
 
+Use the [Words client](clients/README.md) for tap previews and vocabulary saves.
+
 Use `selection::selected(text, start, end)` for an exact word or phrase.
 Offsets are UTF-16 with an exclusive end. The result contains the selected
 term and an optional cue of at most 360 characters. The cue's `start` is
@@ -36,7 +38,7 @@ passage local unless the learner explicitly saves a snippet.
 ## Use
 
     [dependencies]
-    ccez-lang-core = { git = "https://github.com/chris-straka/ccez-lang-core", tag = "v0.2.8" }
+    ccez-lang-core = { git = "https://github.com/chris-straka/ccez-lang-core", tag = "v0.3.0" }
 
 Features: `net` (default: sync and the AI client, over rustls),
 `ja` (Japanese words and furigana with lindera; IPAdic's files are read
