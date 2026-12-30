@@ -161,11 +161,7 @@ impl Statuses {
     /// Queue only the selected form and its displayed sentence until the learning upload.
     /// The headword remains the identity, even for an inflected selection.
     pub fn learn_in(&self, lang: &str, word: &str, term: &str, sentence: &str) -> std::io::Result<()> {
-        let term = term.trim();
-        let sentence = sentence.trim();
-        let usage = (!term.is_empty() && term.chars().count() <= 100 && sentence.chars().count() <= 360
-            && sentence.contains(term) && sentence != term)
-            .then(|| serde_json::json!({"term":term,"sentence":sentence}));
+        let usage = crate::selection::usage(term, sentence);
         self.set_with_usage(lang, word, Status::Learning, usage)
     }
 

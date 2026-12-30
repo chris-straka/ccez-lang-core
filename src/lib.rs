@@ -23,6 +23,7 @@ pub mod dict;
 pub mod fsrs;
 mod error;
 pub mod romaja;
+pub mod selection;
 pub mod sense;
 pub mod status;
 pub mod words;
