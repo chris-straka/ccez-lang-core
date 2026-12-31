@@ -151,19 +151,19 @@ impl Selection {
     }
 
     pub fn reading(&self, body: &str) -> Result<Reading, Error> {
-        let data: Value = serde_json::from_str(body).map_err(|_| Error::Unavailable)?;
+        let data: Value = serde_json::from_str(body).map_err(|_| Error::Rejected)?;
         let word = data["word"]
             .as_str()
             .filter(|s| plain(s, 64))
-            .ok_or(Error::Unavailable)?;
+            .ok_or(Error::Rejected)?;
         let meaning = data["meaning"]
             .as_str()
             .filter(|s| plain(s, 100))
-            .ok_or(Error::Unavailable)?;
+            .ok_or(Error::Rejected)?;
         let status = data["status"]
             .as_str()
             .and_then(Status::parse)
-            .ok_or(Error::Unavailable)?;
+            .ok_or(Error::Rejected)?;
         if self.expected_word.as_deref().is_some_and(|s| s != word)
             || self
                 .expected_meaning
@@ -187,7 +187,7 @@ impl Selection {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(35))
             .build()
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| Error::Invalid)?;
         let mut reply = client
             .post(url)
             .header("content-type", "application/json")
@@ -195,20 +195,27 @@ impl Selection {
             .send()
             .await
             .map_err(|_| Error::Unavailable)?;
-        match reply.status().as_u16() {
-            200 => {}
-            409 => return Err(Error::Conflict),
-            400 | 413 | 422 => return Err(Error::Rejected),
-            _ => return Err(Error::Unavailable),
-        }
+        check_status(reply.status().as_u16())?;
         let mut bytes = Vec::new();
         while let Some(chunk) = reply.chunk().await.map_err(|_| Error::Unavailable)? {
             if bytes.len() + chunk.len() > 8192 {
-                return Err(Error::Unavailable);
+                return Err(Error::Rejected);
             }
             bytes.extend_from_slice(&chunk);
         }
-        self.reading(std::str::from_utf8(&bytes).map_err(|_| Error::Unavailable)?)
+        self.reading(std::str::from_utf8(&bytes).map_err(|_| Error::Rejected)?)
+    }
+}
+
+// Clients can invoke another transport on Unavailable. A denial, an
+// unprocessable response or a changed reading must stop that chain.
+#[cfg(any(feature = "net", test))]
+fn check_status(code: u16) -> Result<(), Error> {
+    match code {
+        200 => Ok(()),
+        409 => Err(Error::Conflict),
+        408 | 429 | 500..=599 => Err(Error::Unavailable),
+        _ => Err(Error::Rejected),
     }
 }
 
@@ -232,6 +239,26 @@ fn endpoint(server: &str) -> Result<reqwest::Url, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_only_for_transient_errors() {
+        assert_eq!(check_status(200), Ok(()));
+        assert_eq!(check_status(409), Err(Error::Conflict));
+        for code in [408, 429, 500, 502, 503, 599] {
+            assert!(check_status(code).unwrap_err().retryable());
+        }
+        for code in [204, 302, 400, 401, 403, 404, 413, 422, 451, 600] {
+            assert_eq!(check_status(code), Err(Error::Rejected));
+        }
+        let tap = Selection::new("fr", "sens", "Je me sens bien.", 6).unwrap();
+        for bad in [
+            "invalid",
+            "{}",
+            r#"{"word":"sens","meaning":"meaning","status":"invalid"}"#,
+        ] {
+            assert_eq!(tap.reading(bad), Err(Error::Rejected));
+        }
+    }
 
     #[test]
     fn exact_selection_and_expected_pair_survive_queue() {
