@@ -23,9 +23,17 @@ No preview writes to the deck. Never prefetch from private fields, log the
 body, or send a passage in place of one sentence. Snippet sync has its own
 explicit opt-in and uses the same guard on a learn operation.
 
+## Vocabulary updates
+
+The Kotlin client includes `WordChanges({ server }) { refresh() }`. Keep one
+instance, start it on screen and stop it when hidden. Callbacks run on a worker.
+It watches only an opaque token. A new token requests ordinary sync, which
+keeps the existing durable cursor and retry rules. A heartbeat never advances
+that cursor or transfers vocabulary. Older servers can use ordinary sync alone.
+
 ## Android routing
 
-Use Kotlin 0.3.1 with the Words Android provider. This patch preserves
+Use Kotlin 0.3.6 with the Words Android provider. This patch preserves
 the 0.3.0 selection, response and save interfaces. The other bindings
 remain available at 0.3.0.
 
@@ -48,7 +56,7 @@ that file, the Kotlin task and the prompt version in sync.
 
 - Rust uses `ccez_lang_core::words_client` from the git tag. Run
   `cargo test --locked words_client`.
-- Kotlin/JVM uses `uk.ccez:words-client:0.3.1`. Resolve only that module with
+- Kotlin/JVM uses `uk.ccez:words-client:0.3.6`. Resolve only that module with
   a Gradle Ivy repository at `https://github.com/chris-straka/ccez-lang-core/releases/download`
   and artifact pattern `v[revision]/[artifact]-[revision].[ext]`, with artifact
   metadata. Android supplies org.json. To test and build the plain JVM jar,

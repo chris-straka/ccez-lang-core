@@ -3,6 +3,7 @@ package uk.ccez.words.client
 import org.json.JSONObject
 
 fun main() {
+    changesTest()
     val line = "🌱 Je me sens bien dans ce sens."
     val first = Selection("fr", "sens", line, 9, "I feel fine this way.")
     val last = first.copy(start = line.lastIndexOf("sens"))
@@ -55,4 +56,40 @@ fun main() {
     check(runCatching { marked.parse("""{"uncertain":true}""") }.exceptionOrNull() is UncertainSelection)
     val quoted = Selection("fr-CA", "sens", "【Tu】 sens quoi ?", 5)
     check(SelectionPrompt(quoted).input().getString("marked") == "[Tu] 【sens】 quoi ?")
+}
+
+private fun changesTest() {
+    val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    val calls = java.util.concurrent.LinkedBlockingQueue<String>()
+    val refreshes = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+    val a = "a".repeat(24)
+    val b = "b".repeat(24)
+    var requests = 0
+    server.createContext("/words/changes") { exchange ->
+        calls.add(exchange.requestURI.query)
+        val next = if (++requests < 3) a else b
+        val body = JSONObject().put("token", next).toString().toByteArray()
+        exchange.sendResponseHeaders(200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+    }
+    server.start()
+    val watcher = WordChanges({ "http://127.0.0.1:${server.address.port}/" }) { refreshes.add(true) }
+    val sec = java.util.concurrent.TimeUnit.SECONDS
+    try {
+        watcher.start()
+        watcher.start()
+        check(refreshes.poll(3, sec) == true)
+        check(calls.poll(3, sec) == "after=")
+        check(calls.poll(3, sec) == "after=$a")
+        check(calls.poll(3, sec) == "after=$a")
+        check(refreshes.poll(3, sec) == true)
+        check(calls.poll(3, sec) == "after=$b")
+        watcher.stop()
+        check(refreshes.isEmpty())
+        watcher.start()
+        check(calls.poll(3, sec) == "after=$b")
+    } finally {
+        watcher.stop()
+        server.stop(0)
+    }
 }
