@@ -13,7 +13,11 @@ public struct Reading: Codable, Sendable, Equatable {
     }
 }
 
-public enum WordsError: Error { case conflict, unavailable, rejected }
+public enum WordsError: Error, Equatable {
+    case conflict, unavailable, rejected, denied
+    /// Only connectivity failures and transient upstream responses permit an offline hint.
+    case upstreamUnavailable
+}
 
 /// Wire representation shared by tap previews and their saves. Offsets count UTF-16 units.
 public struct Selection: Encodable, Sendable, Equatable {
@@ -80,10 +84,28 @@ public struct Selection: Encodable, Sendable, Equatable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(self)
-        let (data, response) = try await session.data(for: request)
-        switch (response as? HTTPURLResponse)?.statusCode {
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError {
+            try Task.checkCancellation()
+            switch error.code {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                 .dnsLookupFailed, .notConnectedToInternet:
+                throw WordsError.upstreamUnavailable
+            case .userAuthenticationRequired, .noPermissionsToReadFile, .dataNotAllowed,
+                 .internationalRoamingOff, .appTransportSecurityRequiresSecureConnection:
+                throw WordsError.denied
+            default:
+                throw error
+            }
+        }
+        try Task.checkCancellation()
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 409: throw WordsError.conflict
         case 400, 422: throw WordsError.rejected
+        case 401, 403, 407, 451: throw WordsError.denied
+        case 408, 429, 500...599: throw WordsError.upstreamUnavailable
         case 200: break
         default: throw WordsError.unavailable
         }
