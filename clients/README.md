@@ -1,4 +1,4 @@
-# Words client 0.3.0
+# Words client 0.3
 
 The Kotlin, Rust, Swift and TypeScript bindings use the same HTTP contract.
 Words owns interpretation, caching, status and vocabulary writes. Apps own
@@ -23,11 +23,32 @@ No preview writes to the deck. Never prefetch from private fields, log the
 body, or send a passage in place of one sentence. Snippet sync has its own
 explicit opt-in and uses the same guard on a learn operation.
 
+## Android routing
+
+Use Kotlin 0.3.1 with the Words Android provider. This patch preserves
+the 0.3.0 selection, response and save interfaces. The other bindings
+remain available at 0.3.0.
+
+Ask Words for the exact occurrence first, even when Android reports no
+public internet. A transport failure or unavailable upstream can use
+the trusted Words app's resolver if enabled. Keep private fields and
+cloud opt-outs private. Stop on rejected input, authorization failures,
+uncertainty or conflict. Never try another model to evade those results.
+The device's dictionary is for provisional display only.
+
+Only the trusted Words app invokes `SelectionPrompt(selection).request()`
+for direct inference. It owns authorization, transport, limits, validation
+and handoff to the service. Use `parse(content)` on the raw assistant
+content. An `UncertainSelection` ends the lookup. A malformed or mismatched
+reply raises `IllegalArgumentException`. Neither can change vocabulary.
+The prompt is a verbatim copy of the service's `selection-v1.txt`. Keep
+that file, the Kotlin task and the prompt version in sync.
+
 ## Packages
 
 - Rust uses `ccez_lang_core::words_client` from the git tag. Run
   `cargo test --locked words_client`.
-- Kotlin/JVM uses `uk.ccez:words-client:0.3.0`. Resolve only that module with
+- Kotlin/JVM uses `uk.ccez:words-client:0.3.1`. Resolve only that module with
   a Gradle Ivy repository at `https://github.com/chris-straka/ccez-lang-core/releases/download`
   and artifact pattern `v[revision]/[artifact]-[revision].[ext]`, with artifact
   metadata. Android supplies org.json. To test and build the plain JVM jar,
@@ -38,5 +59,5 @@ explicit opt-in and uses the same guard on a learn operation.
   `words-client-0.3.0.tgz`. In `clients/typescript` run `npm ci`, `npm test`
   and `npm pack`, then remove the npm scope prefix from the archive name.
 
-When cutting a new version, publish the tested jar and tgz together with
-their checksums on the same commit as the Swift and Rust sources.
+Publish each changed binding and its checksums from the tested tag.
+Never replace files in an existing release.

@@ -33,4 +33,26 @@ fun main() {
     var calls = 0
     val conflict = WordsClient { _, _ -> calls++; error("409") }
     check(runCatching { conflict.save(last, "learning", other) }.isFailure && calls == 1)
+    val marked = SelectionPrompt(first)
+    check(marked.input().getString("marked") == "🌱 Je me 【sens】 bien dans ce sens.")
+    check(SelectionPrompt(last).input().getString("marked") == "🌱 Je me sens bien dans ce 【sens】.")
+    val request = marked.request()
+    val messages = request.getJSONArray("messages")
+    check(request.getString("model") == SelectionPrompt.MODEL && request.getInt("max_tokens") == 192)
+    check(messages.getJSONObject(0).getString("role") == "system")
+    check(JSONObject(messages.getJSONObject(1).getString("content")).getString("term") == "sens")
+    check(marked.parse("""{"term":"sens","word":"se sentir","meaning":"feel"}""") == ResolvedMeaning("se sentir", "feel"))
+    val answer = JSONObject().put("term", "sens").put("word", "l’e\u0301cole").put("meaning", "school")
+    check(marked.parse(answer.toString()).word == "l'école")
+    for (bad in listOf("unclear", "a; b", "a / b", " two", "unknown", "a，b", "a,b", "a|b")) {
+        check(runCatching { marked.parse(answer.put("meaning", bad).toString()) }.exceptionOrNull() is IllegalArgumentException)
+    }
+    for (bad in listOf("not json", """{"term":"other","word":"se sentir","meaning":"feel"}""",
+        """{"term":"sens","word":"word!","meaning":"feel"}""",
+        """{"term":"sens","word":"sens","meaning":"meaning"} extra""")) {
+        check(runCatching { marked.parse(bad) }.exceptionOrNull() is IllegalArgumentException)
+    }
+    check(runCatching { marked.parse("""{"uncertain":true}""") }.exceptionOrNull() is UncertainSelection)
+    val quoted = Selection("fr-CA", "sens", "【Tu】 sens quoi ?", 5)
+    check(SelectionPrompt(quoted).input().getString("marked") == "[Tu] 【sens】 quoi ?")
 }
