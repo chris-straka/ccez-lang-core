@@ -11,6 +11,40 @@ pub const DEFAULT_URL: &str = "https://api.deepseek.com";
 /// DeepSeek V4.1 Flash. `deepseek-v4-flash` is a retired alias.
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
 
+/// Provider IDs published by Words. These can select a model only on
+/// DeepSeek's existing endpoint. They never supply a URL or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct DeepSeekModels {
+    pub flash: String,
+    pub pro: String,
+}
+
+impl Default for DeepSeekModels {
+    fn default() -> Self {
+        Self { flash: DEFAULT_MODEL.into(), pro: "deepseek-v4-pro".into() }
+    }
+}
+
+impl DeepSeekModels {
+    pub(crate) fn valid(&self) -> bool {
+        let valid = |id: &str| (10..=96).contains(&id.len()) && id.starts_with("deepseek-")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        valid(&self.flash) && valid(&self.pro) && self.flash != self.pro
+    }
+
+    /// Resolve the built-in Flash default. Explicit model choices, other
+    /// providers and the stable alias sent to a Words hub pass through.
+    pub fn resolve(&self, url: &str, model: &str) -> String {
+        let base = url.trim().trim_end_matches('/');
+        if (base.is_empty() || base == DEFAULT_URL || base == "https://api.deepseek.com/v1")
+            && (model.trim().is_empty() || model.trim() == DEFAULT_MODEL) && self.valid()
+        {
+            return self.flash.clone();
+        }
+        model.to_string()
+    }
+}
+
 /// Where the AI is and the key for it. The key comes in with each call
 /// and is never logged or kept here. An empty key sends no
 /// Authorization: a hub that adds the owner's key (ccez-words) needs none.

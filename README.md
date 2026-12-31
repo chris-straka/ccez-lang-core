@@ -22,6 +22,15 @@ of ccez-tube's core; nothing in it touches YouTube.
   off) and `Ask` (a chat: DeepSeek's lowest thinking, and its own web
   search and link reading, with what it looked up in the reply).
 
+## Default models
+
+The Words hub resolves the built-in Flash and Pro aliases at request time.
+For direct DeepSeek requests, the optional `modelDefaults` in a normal
+word sync refreshes `Statuses::deepseek_models()`, including on an empty
+delta. Use `resolve(url, model)` to apply the Flash default to a direct
+request. Leave an explicit choice or custom provider alone. The last valid
+names survive restarts and outages. This metadata contains no URLs or keys.
+
 ## Selections
 
 Use the [Words client](clients/README.md) for tap previews and vocabulary saves.

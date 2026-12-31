@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(feature = "net")]
 use std::sync::atomic::Ordering;
 
+use crate::ai::DeepSeekModels;
 use lexicon::base_lang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +76,7 @@ type Lang = BTreeMap<String, (String, Status)>;
 
 pub struct Statuses {
     dir: PathBuf,
+    models: Mutex<DeepSeekModels>,
     langs: Mutex<HashMap<String, Lang>>,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     syncing: AtomicBool,
@@ -82,7 +84,27 @@ pub struct Statuses {
 
 impl Statuses {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), langs: Mutex::new(HashMap::new()), syncing: AtomicBool::new(false) }
+        let dir = dir.into();
+        let names = std::fs::read(dir.join("deepseek-models.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<DeepSeekModels>(&bytes).ok())
+            .filter(DeepSeekModels::valid).unwrap_or_default();
+        Self { dir, models: Mutex::new(names), langs: Mutex::new(HashMap::new()), syncing: AtomicBool::new(false) }
+    }
+
+    /// Last validated names from the normal Words sync. No network or file
+    /// I/O on a tap, even if the configured server is unreachable.
+    pub fn deepseek_models(&self) -> DeepSeekModels {
+        self.models.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn update_models(&self, defaults: &serde_json::Value) {
+        let Ok(next) = <DeepSeekModels as serde::Deserialize>::deserialize(defaults) else { return };
+        if !next.valid() || next == self.deepseek_models() { return }
+        // An optional cache write must never affect the vocabulary cursor.
+        let path = self.dir.join("deepseek-models.json");
+        if write_safely(&path, &serde_json::to_string(&next).unwrap()).is_ok() {
+            *self.models.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        }
     }
 
     fn path(&self, lang: &str) -> PathBuf {
@@ -444,6 +466,7 @@ impl Statuses {
             checkpoint(&state)?;
         }
 
+        self.update_models(&down["modelDefaults"]);
         if !state.pending.is_empty() {
             let up: Vec<serde_json::Value> = state
                 .pending
@@ -494,6 +517,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ccez-status-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         (Statuses::new(&dir), dir)
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn default_models_follow_empty_syncs_and_survive_offline_restarts() {
+        use crate::ai::{DEFAULT_MODEL, DEFAULT_URL};
+        use serde_json::json;
+        let (s, dir) = store("models");
+        let pull = |names| s.sync_with("test", move |_| std::future::ready(Ok(
+            json!({"words":[],"seq":0,"modelDefaults":names}).to_string()
+        )), |_| std::future::ready(false));
+        assert_eq!(s.deepseek_models().flash, DEFAULT_MODEL);
+        pull(json!({"flash":"deepseek-test-flash","pro":"deepseek-test-pro"})).await.unwrap();
+        let m = s.deepseek_models();
+        assert_eq!(m.resolve(DEFAULT_URL, DEFAULT_MODEL), "deepseek-test-flash");
+        assert_eq!(m.resolve("", ""), "deepseek-test-flash");
+        assert_eq!(m.resolve("https://api.deepseek.com.invalid", DEFAULT_MODEL), DEFAULT_MODEL);
+        assert_eq!(m.resolve(DEFAULT_URL, "chosen-model"), "chosen-model");
+        assert_eq!(m.resolve(DEFAULT_URL, "deepseek-v4-pro"), "deepseek-v4-pro");
+        for bad in [json!(null), json!({"flash":"https://example.org","pro":"deepseek-pro"}),
+            json!({"flash":"deepseek-flash","pro":"deepseek-flash"})] {
+            pull(bad).await.unwrap();
+            assert_eq!(s.deepseek_models(), m);
+        }
+        assert_eq!(Statuses::new(&dir).deepseek_models(), m);
+        pull(json!({"flash":DEFAULT_MODEL,"pro":"deepseek-v4-pro"})).await.unwrap();
+        assert_eq!(Statuses::new(&dir).deepseek_models(), DeepSeekModels::default());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
